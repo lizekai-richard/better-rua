@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pear <pear@localhost>
+Date: Mon, 17 Sep 2001 00:00:00 +0000
+Subject: [PATCH] bridge: fix a packed stream's context-parallel indices come
+ from Megatron-Core's batch partitioning as it is
+
+get_thd_cp_partition_indices asked get_batch_on_this_cp_rank for an is_hybrid_cp parameter Megatron-Core does not have, and raised for every packed (THD) input once the context-parallel size is above one. It calls the function with the arguments it takes: a static context-parallel group and cu_seqlens select the per-document zigzag split.
+---
+ megatron/bridge/utils/packed_seq.py | 14 ++++----------
+ 1 file changed, 4 insertions(+), 10 deletions(-)
+
+diff --git a/megatron/bridge/utils/packed_seq.py b/megatron/bridge/utils/packed_seq.py
+index 725186ef3..f092631a0 100644
+--- a/megatron/bridge/utils/packed_seq.py
++++ b/megatron/bridge/utils/packed_seq.py
+@@ -17,7 +17,6 @@
+ 
+ from __future__ import annotations
+ 
+-import inspect
+ import math
+ 
+ import torch
+@@ -55,13 +54,9 @@ def get_thd_cp_partition_indices(
+             THD partitioning through ``get_batch_on_this_cp_rank``.
+     """
+     mcore_version = PkgVersion(megatron.core.__version__)
+-    supports_thd_partitioning = (
+-        "is_hybrid_cp" in inspect.signature(get_batch_on_this_cp_rank).parameters
+-    )
+-    if mcore_version < _MIN_MCORE_THD_CP_VERSION or not supports_thd_partitioning:
++    if mcore_version < _MIN_MCORE_THD_CP_VERSION:
+         raise RuntimeError(
+-            "THD context-parallel partitioning requires Megatron-Core >= 0.18.0 with "
+-            "get_batch_on_this_cp_rank(..., is_hybrid_cp=...); "
++            "THD context-parallel partitioning requires Megatron-Core >= 0.18.0; "
+             f"found {megatron.core.__version__}. Please upgrade Megatron-Core."
+         )
+ 
+@@ -71,9 +66,8 @@ def get_thd_cp_partition_indices(
+         "cu_seqlens": cu_seqlens.unsqueeze(0) if cu_seqlens.dim() == 1 else cu_seqlens,
+         "cu_seqlens_padded": None,
+     }
+-    partitioned_batch = get_batch_on_this_cp_rank(
+-        index_batch, is_hybrid_cp=False, cp_group=cp_group
+-    )
++    # cu_seqlens is set and CP is static: the per-document zigzag split of every sample
++    partitioned_batch = get_batch_on_this_cp_rank(index_batch, dynamic_cp=False, cp_group=cp_group)
+     return partitioned_batch["tokens"].squeeze(0).to(device=device, dtype=torch.long)
+ 
+ 

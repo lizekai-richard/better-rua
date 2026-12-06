@@ -1,0 +1,8 @@
+# shellcheck shell=bash disable=SC2034
+# Sourced, not run: the upstream Megatron-LM commit the SFT environment and pear/sft run with
+# (scripts/install/megatron/build_in_container.sh). The patches beside this file go on that commit, in order
+# (git am 3rdparty/Megatron-LM/patches/*.patch in the checkout): a run without them works until its
+# context-parallel size is above one, when the model must hand every rank an equal slice of a pack.
+MEGATRON_URL=https://github.com/NVIDIA/Megatron-LM.git
+# main: Keep shortcut MoE overlap collectives on the main stream (#9627)
+MEGATRON_COMMIT=c755fd1d9d6506d2529716eb2f918a11c84ca21b

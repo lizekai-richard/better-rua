@@ -104,7 +104,7 @@ pear = ["deploy/station/gui/page/**"]
 [tool.ruff]
 line-length = 120  # verl's, so that code moved between the two keeps its formatting
 # tests/ and its directories with a helper module too: test files import their helpers by name, as pytest runs them
-src = [".", "tests", "tests/sim", "tests/deploy/station"]
+src = [".", "tests", "tests/sim", "tests/sft", "tests/deploy/station"]
 
 [tool.ruff.lint]
 # verl's imports sort with pear's: PEAR extends verl's classes
