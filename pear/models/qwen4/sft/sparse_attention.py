@@ -7,9 +7,11 @@ import torch
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import apply_rotary_pos_emb_absolute
 
+from pear.models.qwen3_5.sft.context_parallel import Exchange
 from pear.models.qwen4.sft.config import Qwen4TransformerConfig
 from pear.models.qwen4.sft.gated_residual import BranchNorm
 from pear.models.qwen4.sft.packed_sequences import PackedSequences
+from pear.models.qwen4.sft.tensor_parallel import TokenShards
 
 
 class BlockIndexer(torch.nn.Module):
@@ -30,15 +32,16 @@ class BlockIndexer(torch.nn.Module):
         self.q_layernorm = BranchNorm(self.head_dim, self.head_dim, config.layernorm_epsilon)
         self.k_layernorm = BranchNorm(self.head_dim, self.head_dim, config.layernorm_epsilon)
 
-    def forward(self, hidden_states: torch.Tensor, rotary_pos_emb: torch.Tensor) -> torch.Tensor | None:
-        """Returns which tokens [tokens, tokens] each token of ``hidden_states`` [tokens, 1, hidden] attends to, or
-        None when that is every token up to itself."""
-        token_n = hidden_states.shape[0]
-        block_n = token_n // self.block_tokens
-        if block_n <= self.budget_blocks:
-            return None
+    def chooses(self, token_n: int) -> bool:
+        """Whether a sequence of ``token_n`` tokens has more complete blocks than a query attends to."""
+        return token_n // self.block_tokens > self.budget_blocks
 
-        queries, keys = self.index_qk_proj(hidden_states).split([self.head_n * self.head_dim, self.head_dim], dim=-1)
+    def forward(self, queries_and_keys: torch.Tensor, rotary_pos_emb: torch.Tensor) -> torch.Tensor:
+        """Returns which tokens [tokens, tokens] each token of a sequence attends to, for the sequence's
+        ``queries_and_keys`` [tokens, 1, (heads + 1) * head dim]: ``index_qk_proj`` of the layer's input."""
+        token_n = queries_and_keys.shape[0]
+        block_n = token_n // self.block_tokens
+        queries, keys = queries_and_keys.split([self.head_n * self.head_dim, self.head_dim], dim=-1)
         queries = self.q_layernorm(queries.unflatten(-1, (self.head_n, self.head_dim)))
         queries = apply_rotary_pos_emb_absolute(queries, rotary_pos_emb, config=self.config)
         # a block's key is the mean of its tokens' keys, at the position of its first token
@@ -71,10 +74,14 @@ class BlockIndexer(torch.nn.Module):
 
 
 class SparseSelfAttention(Qwen3VLSelfAttention):
-    """Megatron-LM's gated grouped-query self attention of Qwen, attending to what a BlockIndexer chooses."""
+    """Megatron-LM's gated grouped-query self attention of Qwen, attending to what a BlockIndexer chooses. On
+    several tensor parallel ranks its heads are split as Megatron-LM splits them; the indexer is every rank's
+    whole, and chooses the same on each. The ranks of a context parallel group exchange their slices of every head
+    for the whole pack of a share of the heads, attend, and exchange back, as PEAR's context parallelism does."""
 
-    def __init__(self, config: Qwen4TransformerConfig, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, config: Qwen4TransformerConfig, shards: TokenShards, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)
+        self.shards = shards
         self.indexer = BlockIndexer(config)
 
     def forward(
@@ -84,27 +91,74 @@ class SparseSelfAttention(Qwen3VLSelfAttention):
         sequences: PackedSequences | None = None,
         **kwargs: Any,
     ) -> tuple:
-        """Returns the layer's output for ``hidden_states`` [tokens, 1, hidden], and its bias (None). The tokens are
-        one sequence, or the ``sequences`` of a pack: each attends to itself alone, and its padding to nothing."""
+        """Returns the layer's output for ``hidden_states`` [own tokens, 1, hidden], this rank's tokens, and its
+        bias (None). All the ranks' tokens are one sequence, or the ``sequences`` of a pack: each attends to itself
+        alone, and its padding to nothing. ``rotary_pos_emb`` is every rank's tokens'."""
+        # of the slice's tokens, for this rank's heads
         query, key, value, gate = self.get_query_key_value_tensors(hidden_states, None, output_gate=True)
-        query = apply_rotary_pos_emb_absolute(query, rotary_pos_emb, config=self.config)
-        key = apply_rotary_pos_emb_absolute(key, rotary_pos_emb, config=self.config)
+        slice_first, slice_end = self.shards.sliced(len(rotary_pos_emb))
+        query = apply_rotary_pos_emb_absolute(query, rotary_pos_emb[slice_first:slice_end], config=self.config)
+        key = apply_rotary_pos_emb_absolute(key, rotary_pos_emb[slice_first:slice_end], config=self.config)
+        # of every token, for this rank's share of those heads
+        head_n = query.shape[2]
+        query, key, value = self.every_slice_of_a_share_of_the_heads(query, key, value)
+        spans = [(0, len(query))] if sequences is None else sequences.spans()
+        queries_and_keys = None
+        if any(self.indexer.chooses(end - start) for start, end in spans):
+            queries_and_keys = self.shards.whole(self.indexer.index_qk_proj(hidden_states))
+
+        def attended(start: int, end: int) -> torch.Tensor | None:
+            """What the tokens of a sequence attend to, None where that is every token up to itself."""
+            if not self.indexer.chooses(end - start):
+                return None
+
+            return self.indexer(queries_and_keys[start:end], rotary_pos_emb[start:end])
+
         if sequences is None:
-            output = self.attention(query, key, value, self.indexer(hidden_states, rotary_pos_emb))
+            output = self.attention(query, key, value, attended(0, len(query)))
         else:
             # the pack's tokens in order: every sequence's attention, zeros for the padding between and after them
             pieces, done = [], 0
-            for start, end in sequences.spans():
-                attended = self.indexer(hidden_states[start:end], rotary_pos_emb[start:end])
+            for start, end in spans:
                 pieces += [
                     query.new_zeros(start - done, 1, query.shape[2] * query.shape[3]),
-                    self.attention(query[start:end], key[start:end], value[start:end], attended),
+                    self.attention(query[start:end], key[start:end], value[start:end], attended(start, end)),
                 ]
                 done = end
             pieces.append(query.new_zeros(len(query) - done, 1, query.shape[2] * query.shape[3]))
             output = torch.cat(pieces)
 
+        if self.shards.slice_n > 1:
+            # [tokens, 1, own heads * channels] back to [slice tokens, 1, heads * channels]
+            output = output.unflatten(-1, (head_n // self.shards.slice_n, -1))
+            output = Exchange.apply(output, 0, 2, self.shards.slice_group).flatten(-2)
+
         return self.linear_proj(self._apply_output_gate(output, gate))
+
+    def every_slice_of_a_share_of_the_heads(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> tuple:
+        """The queries, keys and values [tokens, 1, heads / slices, channels] of every token for this rank's share
+        of the heads, for those [slice tokens, 1, heads, channels] of its slice for the heads it came with. A key
+        and value head that fewer ranks than the context parallel group share goes to each of them."""
+        slice_n = self.shards.slice_n
+        if slice_n == 1:
+            return query, key, value
+        if query.shape[2] % slice_n:
+            raise ValueError(f"{query.shape[2]} query heads cannot be shared out to {slice_n} context parallel ranks")
+        if key.shape[2] % slice_n:
+            if slice_n % key.shape[2]:
+                raise ValueError(
+                    f"{key.shape[2]} key heads cannot be shared out to {slice_n} context parallel ranks: one must be "
+                    "a multiple of the other"
+                )
+            copies = slice_n // key.shape[2]
+            key, value = key.repeat_interleave(copies, dim=2), value.repeat_interleave(copies, dim=2)
+        # one exchange: each rank's part holds its query heads, then its key heads, then its value heads
+        parts = zip(query.chunk(slice_n, dim=2), key.chunk(slice_n, dim=2), value.chunk(slice_n, dim=2))
+        exchanged = torch.cat([tensor for part in parts for tensor in part], dim=2)
+        exchanged = Exchange.apply(exchanged, 2, 0, self.shards.slice_group)
+        own_keys = key.shape[2] // slice_n
+
+        return exchanged.split([query.shape[2] // slice_n, own_keys, own_keys], dim=2)
 
     @staticmethod
     def attention(

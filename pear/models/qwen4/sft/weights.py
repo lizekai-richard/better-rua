@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import torch
 from megatron.bridge.models.conversion.param_mapping import (
@@ -16,6 +17,7 @@ from megatron.bridge.models.conversion.param_mapping import (
     split_qkv_biases,
     split_qkv_weights,
 )
+from megatron.core.utils import get_pg_rank, get_pg_size
 from safetensors import safe_open
 
 from pear.models.qwen4.sft.language_model import Qwen4LanguageModel
@@ -49,23 +51,70 @@ class SafetensorsDirectory:
             return file.get_tensor(name)
 
 
+@dataclass(frozen=True)
+class Split:
+    """A tensor split over the ranks of a tensor parallel group: along ``dim`` into equal parts, in the ranks'
+    order."""
+
+    dim: int
+    group: Any
+
+    def part(self, whole: torch.Tensor) -> torch.Tensor:
+        """This rank's part of the whole tensor."""
+        return whole.chunk(get_pg_size(self.group), dim=self.dim)[get_pg_rank(self.group)]
+
+    def whole(self, part: torch.Tensor) -> torch.Tensor:
+        """The whole tensor of every rank's part, of which ``part`` is this rank's (on its GPU)."""
+        rank_n = get_pg_size(self.group)
+        if rank_n == 1:
+            return part
+        every = part.new_empty(rank_n * part.shape[0], *part.shape[1:])
+        torch.distributed.all_gather_into_tensor(every, part.contiguous(), group=self.group)
+
+        return torch.cat(every.unflatten(0, (rank_n, -1)).unbind(0), dim=self.dim)
+
+
+def interleaved(sizes: tuple[int, ...], part_n: int) -> tuple[Callable, Callable]:
+    """Both ways between a tensor whose rows are components of ``sizes`` one after another (a gated unit's gate
+    and what it gates) and the same rows as ``part_n`` parts, each an equal share of every component in order: the
+    parts the ranks of a tensor parallel group hold of a layer that makes the components."""
+
+    def parts(components: torch.Tensor) -> torch.Tensor:
+        shares = [component.chunk(part_n) for component in components.split(list(sizes))]
+
+        return torch.cat([shares[component][part] for part in range(part_n) for component in range(len(sizes))])
+
+    def components(parts: torch.Tensor) -> torch.Tensor:
+        shares = parts.split([size // part_n for size in sizes] * part_n)
+        every = range(len(sizes))
+
+        return torch.cat([shares[part * len(sizes) + component] for component in every for part in range(part_n)])
+
+    return parts, components
+
+
 @dataclass
 class Entry:
-    """One parameter or buffer of the model with the checkpoint tensors it is made of, and both ways between them."""
+    """One parameter or buffer of the model with the checkpoint tensors it is made of, and both ways between them
+    and the model's whole tensor: the parts of every rank where it is split over a tensor parallel group."""
 
     target: str
     sources: tuple[str, ...]
     to_target: Callable[..., torch.Tensor] = lambda tensor: tensor
     to_sources: Callable[[torch.Tensor], tuple[torch.Tensor, ...]] = lambda tensor: (tensor,)
     # where a transformers model holds this tensor as one row of a parameter, with the entries after it: that
-    # parameter's name
+    # parameter's name, and the row of the model's whole tensor
     row_of: str | None = None
+    to_row: Callable[[torch.Tensor], torch.Tensor] = lambda tensor: tensor
+    # how the ranks of a tensor parallel group split the tensor, where they do
+    split: Split | None = None
 
 
 class HuggingFaceWeights:
     """A Hugging Face Qwen4 checkpoint's weights as the parameters of a Qwen4Model, or its language model's as those
-    of a Qwen4LanguageModel, that one rank holds whole (tensor and expert parallel sizes of one), and those
-    parameters' gradients back under the names a transformers model has its parameters by."""
+    of a Qwen4LanguageModel, and those parameters' gradients back under the names a transformers model has its
+    parameters by. On several tensor parallel ranks each rank reads the checkpoint and takes its part of the tensors
+    the model splits; all the experts are on every rank (an expert parallel size of one)."""
 
     LANGUAGE_MODEL = "model.language_model."
     VISION_MODEL = "model.visual."
@@ -87,6 +136,12 @@ class HuggingFaceWeights:
         self.config = self.language_model.config
         self.checkpoint_names = set(checkpoint_names)
         self.targets = {**dict(model.named_buffers()), **dict(model.named_parameters())}
+        # a linear layer's weight split by its outputs or by its inputs: over the model's tensor parallel group, and
+        # over the experts'
+        groups = self.language_model.pg_collection
+        self.outputs, self.inputs = Split(0, groups.tp), Split(1, groups.tp)
+        self.expert_outputs, self.expert_inputs = Split(0, groups.expt_tp), Split(1, groups.expt_tp)
+        self.rank_n, self.expert_rank_n = get_pg_size(groups.tp), get_pg_size(groups.expt_tp)
         self._entries: list[Entry] | None = None
 
     def load(self, tensors: SafetensorsDirectory) -> None:
@@ -107,6 +162,8 @@ class HuggingFaceWeights:
                 if name not in entry.sources:
                     del recent[name]
             value = entry.to_target(*(recent[name] for name in entry.sources))
+            if entry.split is not None:
+                value = entry.split.part(value)
             if value.shape != target.shape:
                 raise ValueError(f"{entry.target} is {tuple(target.shape)}, the checkpoint's {tuple(value.shape)}")
             self.assign(target, value)
@@ -132,7 +189,9 @@ class HuggingFaceWeights:
     def gradients(self, prefix: str = "") -> dict[str, torch.Tensor]:
         """The gradients of the model's parameters in float32, under the names a transformers model has the same
         parameters by: every expert's of a layer in one tensor, whichever way the checkpoint stores them. With a
-        prefix, of the parameters whose names there start with it."""
+        prefix, of the parameters whose names there start with it. On several tensor parallel ranks every rank
+        calls this: a split parameter's gradient is gathered from them, and one every rank holds whole is this
+        rank's (Megatron-LM's training adds those up over the ranks where each has a part)."""
         gradients: dict[str, torch.Tensor] = {}
         rows: dict[str, list[torch.Tensor]] = {}
         for entry in self.entries():
@@ -141,10 +200,13 @@ class HuggingFaceWeights:
             gradient = getattr(self.targets[entry.target], "grad", None)
             if gradient is None:
                 continue
+            gradient = gradient.float()
+            if entry.split is not None:
+                gradient = entry.split.whole(gradient)
             if entry.row_of is not None:
-                rows.setdefault(entry.row_of, []).append(gradient.float())
+                rows.setdefault(entry.row_of, []).append(entry.to_row(gradient))
             else:
-                gradients.update(zip(entry.sources, entry.to_sources(gradient.float())))
+                gradients.update(zip(entry.sources, entry.to_sources(gradient)))
         for name, tensors in rows.items():
             gradients[name] = torch.stack(tensors)
 
@@ -173,7 +235,9 @@ class HuggingFaceWeights:
         ]
         for index in range(config.num_layers):
             layer, block = f"{target}decoder.layers.{index}.", f"{source}blocks.{index}."
-            for kind, apart in (("weight", split_qkv_weights), ("bias", split_qkv_biases)):
+            # a layer that splits its outputs splits its weight and its bias by them; one that splits its inputs,
+            # its weight
+            for kind, apart, inputs in (("weight", split_qkv_weights, self.inputs), ("bias", split_qkv_biases, None)):
                 entries += [
                     # the checkpoint's queries, keys and values one after another; Megatron-LM's by head
                     Entry(
@@ -181,19 +245,20 @@ class HuggingFaceWeights:
                         (f"{block}attn.qkv.{kind}",),
                         lambda qkv: merge_qkv_weights(config, *qkv.chunk(3)),
                         lambda qkv, apart=apart: (torch.cat(apart(config, qkv)),),
+                        split=self.outputs,
                     ),
                     # a layer's norm is a part of the projection after it
                     Entry(f"{layer}self_attention.linear_qkv.layer_norm_{kind}", (f"{block}norm1.{kind}",)),
                     Entry(f"{layer}mlp.linear_fc1.layer_norm_{kind}", (f"{block}norm2.{kind}",)),
-                    Entry(f"{layer}self_attention.linear_proj.{kind}", (f"{block}attn.proj.{kind}",)),
-                    Entry(f"{layer}mlp.linear_fc1.{kind}", (f"{block}mlp.linear_fc1.{kind}",)),
-                    Entry(f"{layer}mlp.linear_fc2.{kind}", (f"{block}mlp.linear_fc2.{kind}",)),
+                    Entry(f"{layer}self_attention.linear_proj.{kind}", (f"{block}attn.proj.{kind}",), split=inputs),
+                    Entry(f"{layer}mlp.linear_fc1.{kind}", (f"{block}mlp.linear_fc1.{kind}",), split=self.outputs),
+                    Entry(f"{layer}mlp.linear_fc2.{kind}", (f"{block}mlp.linear_fc2.{kind}",), split=inputs),
                 ]
-        for name in ("patch_norm", "linear_fc1", "linear_fc2"):
-            theirs = "norm" if name == "patch_norm" else name
+        for kind, inputs in (("weight", self.inputs), ("bias", None)):
             entries += [
-                Entry(f"{target}merger.{name}.{kind}", (f"{source}merger.{theirs}.{kind}",))
-                for kind in ("weight", "bias")
+                Entry(f"{target}merger.patch_norm.{kind}", (f"{source}merger.norm.{kind}",)),
+                Entry(f"{target}merger.linear_fc1.{kind}", (f"{source}merger.linear_fc1.{kind}",), split=self.outputs),
+                Entry(f"{target}merger.linear_fc2.{kind}", (f"{source}merger.linear_fc2.{kind}",), split=inputs),
             ]
 
         return entries
@@ -201,8 +266,9 @@ class HuggingFaceWeights:
     def language_entries(self) -> list[Entry]:
         prefix = self.LANGUAGE_MODEL
         entries = [
-            Entry("embedding.word_embeddings.weight", (f"{prefix}embed_tokens.weight",)),
-            Entry("output_layer.weight", ("lm_head.weight",)),
+            # both split by the vocabulary
+            Entry("embedding.word_embeddings.weight", (f"{prefix}embed_tokens.weight",), split=self.outputs),
+            Entry("output_layer.weight", ("lm_head.weight",), split=self.outputs),
             *self.gate_entries("decoder.readout.", f"{prefix}hyper_connection_mixer.", writes=False),
         ]
         for index, layer in enumerate(self.language_model.decoder.layers):
@@ -228,20 +294,35 @@ class HuggingFaceWeights:
         config = self.config
         projections = tuple(f"{source}in_proj_{part}.weight" for part in ("qkv", "z", "b", "a"))
 
+        # a rank has its share of the heads: of each projection's outputs, of the convolution's filters and of the
+        # decays, which the checkpoint has for the queries, the keys and the values one after another
+        rank_n = self.rank_n
+        keys = config.linear_key_head_dim * config.linear_num_key_heads
+        values = config.linear_value_head_dim * config.linear_num_value_heads
+        by_rank, by_kind = interleaved((keys, keys, values), rank_n)
+
         def fused(qkv: torch.Tensor, z: torch.Tensor, b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
-            return merge_gdn_linear_weights(config, *_fuse_gdn_separate_to_grouped(config, qkv, z, b, a), tp_size=1)
+            grouped = _fuse_gdn_separate_to_grouped(config, qkv, z, b, a)
+
+            return merge_gdn_linear_weights(config, *grouped, tp_size=rank_n)
 
         def separate(in_proj: torch.Tensor) -> tuple[torch.Tensor, ...]:
-            return _split_gdn_grouped_to_separate(config, *split_gdn_linear_weights(config, in_proj, tp_size=1))
+            return _split_gdn_grouped_to_separate(config, *split_gdn_linear_weights(config, in_proj, tp_size=rank_n))
 
         return [
-            Entry(f"{target}in_proj.weight", projections, fused, separate),
-            Entry(f"{target}conv1d.weight", (f"{source}conv1d.weight",)),
-            Entry(f"{target}A_log", (f"{source}A_log",)),
-            Entry(f"{target}dt_bias", (f"{source}dt_bias",)),
+            Entry(f"{target}in_proj.weight", projections, fused, separate, split=self.outputs),
+            Entry(
+                f"{target}conv1d.weight",
+                (f"{source}conv1d.weight",),
+                by_rank,
+                lambda filters: (by_kind(filters),),
+                split=self.outputs,
+            ),
+            Entry(f"{target}A_log", (f"{source}A_log",), split=self.outputs),
+            Entry(f"{target}dt_bias", (f"{source}dt_bias",), split=self.outputs),
             # the checkpoint's gain, Megatron-LM's as its distance from one
             Entry(f"{target}out_norm.weight", (f"{source}norm.weight",), lambda gain: gain - 1),
-            Entry(f"{target}out_proj.weight", (f"{source}out_proj.weight",)),
+            Entry(f"{target}out_proj.weight", (f"{source}out_proj.weight",), split=self.inputs),
         ]
 
     def attention_entries(self, target: str, source: str) -> list[Entry]:
@@ -254,10 +335,11 @@ class HuggingFaceWeights:
                 projections,
                 lambda q, k, v: merge_qkv_weights(config, q, k, v),
                 lambda qkv: split_qkv_weights(config, qkv),
+                split=self.outputs,
             ),
             Entry(f"{target}q_layernorm.weight", (f"{source}q_norm.weight",)),
             Entry(f"{target}k_layernorm.weight", (f"{source}k_norm.weight",)),
-            Entry(f"{target}linear_proj.weight", (f"{source}o_proj.weight",)),
+            Entry(f"{target}linear_proj.weight", (f"{source}o_proj.weight",), split=self.inputs),
             Entry(f"{target}indexer.index_qk_proj.weight", (f"{source}indexer.index_qk_proj.weight",)),
             Entry(f"{target}indexer.q_layernorm.weight", (f"{source}indexer.q_layernorm.weight",)),
             Entry(f"{target}indexer.k_layernorm.weight", (f"{source}indexer.k_layernorm.weight",)),
@@ -265,15 +347,29 @@ class HuggingFaceWeights:
 
     def expert_entries(self, target: str, source: str) -> list[Entry]:
         shared = tuple(f"{source}shared_expert.{part}_proj.weight" for part in ("gate", "up"))
+        # a gated unit's first projection: its gate's rows, then the rows it gates, a rank's share of both
+        width = self.config.moe_shared_expert_intermediate_size
+        by_rank, by_kind = interleaved((width, width), self.rank_n)
         entries = [
             Entry(f"{target}router.weight", (f"{source}gate.weight",)),
-            # a gated unit's first projection: its gate's rows, then the rows it gates
             Entry(
-                f"{target}shared_experts.linear_fc1.weight", shared, lambda gate, up: torch.cat([gate, up]), self.halves
+                f"{target}shared_experts.linear_fc1.weight",
+                shared,
+                lambda gate, up: by_rank(torch.cat([gate, up])),
+                lambda first: tuple(by_kind(first).chunk(2)),
+                split=self.outputs,
             ),
-            Entry(f"{target}shared_experts.linear_fc2.weight", (f"{source}shared_expert.down_proj.weight",)),
+            Entry(
+                f"{target}shared_experts.linear_fc2.weight",
+                (f"{source}shared_expert.down_proj.weight",),
+                split=self.inputs,
+            ),
             Entry(f"{target}shared_experts.gate_weight", (f"{source}shared_expert_gate.weight",)),
         ]
+        # the experts are split over their own tensor parallel group, as wide as the model's unless a run says so
+        width = self.config.moe_ffn_hidden_size
+        by_rank, by_kind = interleaved((width, width), self.expert_rank_n)
+        halves = dict(to_row=by_kind, split=self.expert_outputs)
         # every expert's weights in one tensor: a transformers model's parameters, and a released checkpoint's
         packed_first, packed_second = f"{source}experts.gate_up_proj", f"{source}experts.down_proj"
         packed = packed_first in self.checkpoint_names
@@ -284,15 +380,16 @@ class HuggingFaceWeights:
                 first, second = (f"{target}experts.local_experts.{expert}.linear_fc{layer}.weight" for layer in (1, 2))
             if packed:
                 entries += [
-                    Entry(first, (packed_first,), self.row(expert), row_of=packed_first),
-                    Entry(second, (packed_second,), self.row(expert), row_of=packed_second),
+                    Entry(first, (packed_first,), self.row(expert, by_rank), row_of=packed_first, **halves),
+                    Entry(second, (packed_second,), self.row(expert), row_of=packed_second, split=self.expert_inputs),
                 ]
             else:
                 # an expert's weights as transformers saves a model it holds
                 own = tuple(f"{source}experts.{expert}.{part}_proj.weight" for part in ("gate", "up"))
+                down = (f"{source}experts.{expert}.down_proj.weight",)
                 entries += [
-                    Entry(first, own, lambda gate, up: torch.cat([gate, up]), row_of=packed_first),
-                    Entry(second, (f"{source}experts.{expert}.down_proj.weight",), row_of=packed_second),
+                    Entry(first, own, lambda gate, up: by_rank(torch.cat([gate, up])), row_of=packed_first, **halves),
+                    Entry(second, down, row_of=packed_second, split=self.expert_inputs),
                 ]
 
         return entries
@@ -311,12 +408,14 @@ class HuggingFaceWeights:
             return torch.cat(rows)
 
         entries = [
-            # the table's rows, whole or as the equal shards a checkpoint stores them in
+            # the table's rows, whole or as the equal shards a checkpoint stores them in; the ranks split their
+            # features
             Entry(
                 f"{target}table.weight",
                 tuple(shards) or (f"{table}weight",),
                 joined,
                 lambda rows: tuple(rows.chunk(max(len(shards), 1))),
+                split=self.inputs,
             ),
             Entry(f"{target}multipliers", (f"{source}ple_embedding.layer_multipliers",)),
             Entry(f"{target}head_rows", (f"{source}ple_embedding.ngram_heads_vocab_sizes",)),
@@ -329,9 +428,6 @@ class HuggingFaceWeights:
         return entries
 
     @staticmethod
-    def halves(tensor: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return tuple(tensor.chunk(2))
-
-    @staticmethod
-    def row(index: int) -> Callable[[torch.Tensor], torch.Tensor]:
-        return lambda tensor: tensor[index]
+    def row(index: int, of_row: Callable[[torch.Tensor], torch.Tensor] = lambda row: row) -> Callable:
+        """A tensor's row ``index``, as ``of_row`` gives it."""
+        return lambda tensor: of_row(tensor[index])

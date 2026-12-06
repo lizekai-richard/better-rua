@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import torch
-from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+
+from pear.models.qwen3_5.sft.context_parallel import Qwen3_5SliceGatedDeltaNet
 
 
-class SigmoidGatedDeltaNet(GatedDeltaNet):
+class SigmoidGatedDeltaNet(Qwen3_5SliceGatedDeltaNet):
     """Megatron-LM's gated delta net with the output gate of Qwen4: the normalized recurrence output times the
-    sigmoid of the gate, where Qwen3.5 has the layer's activation."""
+    sigmoid of the gate, where Qwen3.5 has the layer's activation. On the slice of a pack that a context parallel
+    rank holds it takes what comes before the slice from the earlier ranks, as Qwen3.5's does."""
 
     def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         return self._apply_gated_norm_unfused(x, gate)

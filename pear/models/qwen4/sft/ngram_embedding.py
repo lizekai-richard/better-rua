@@ -7,6 +7,7 @@ import torch
 from pear.models.qwen4.sft.config import Qwen4TransformerConfig
 from pear.models.qwen4.sft.gated_residual import BranchNorm
 from pear.models.qwen4.sft.packed_sequences import PackedSequences
+from pear.models.qwen4.sft.tensor_parallel import FeatureSplitEmbedding, TokenShards
 
 
 class NgramEmbedding(torch.nn.Module):
@@ -14,10 +15,13 @@ class NgramEmbedding(torch.nn.Module):
     to ``ngram_size`` is hashed by several heads into one table; the rows a token's n-grams hit, side by side, are
     projected to a value and to one key per branch of the stream. Each branch takes the value at the gate its
     normalized state and its key agree on, and a dilated causal convolution over the gated values adds their recent
-    past."""
+    past. On several tensor parallel ranks the table is split by its features, the other parameters are every
+    rank's whole, and a rank computes what is added for its own tokens: with the last tokens of the slice before
+    where the ranks of a context parallel group hold a pack in slices."""
 
-    def __init__(self, config: Qwen4TransformerConfig) -> None:
+    def __init__(self, config: Qwen4TransformerConfig, shards: TokenShards) -> None:
         super().__init__()
+        self.shards = shards
         hidden_size, branch_n = config.hidden_size, config.residual_branch_n
         stream_size = hidden_size * branch_n
         self.hidden_size = hidden_size
@@ -32,10 +36,7 @@ class NgramEmbedding(torch.nn.Module):
         self.register_buffer("multipliers", torch.ones(config.ngram_size, dtype=torch.long))
         self.register_buffer("head_rows", torch.ones(head_n, dtype=torch.long))
         self.register_buffer("head_first_rows", torch.zeros(head_n, dtype=torch.long))
-        # the table is a checkpoint's: zeros until one is loaded, in the model's precision, not billions of numbers
-        # drawn at random in float32
-        rows = torch.zeros(config.ngram_rows, config.ngram_dim // head_n, dtype=config.params_dtype)
-        self.table = torch.nn.Embedding(config.ngram_rows, config.ngram_dim // head_n, _weight=rows)
+        self.table = FeatureSplitEmbedding(config.ngram_rows, config.ngram_dim // head_n, config.params_dtype, shards)
 
         self.key_proj = torch.nn.Linear(config.ngram_dim, stream_size, bias=False)
         self.value_proj = torch.nn.Linear(config.ngram_dim, hidden_size, bias=False)
@@ -45,14 +46,23 @@ class NgramEmbedding(torch.nn.Module):
         # one filter per feature of the stream, over the tokens ngram_size apart
         self.conv_dilation = config.ngram_size
         self.conv_weight = torch.nn.Parameter(torch.zeros(stream_size, 1, config.ngram_conv_kernel))
+        for module in (self.key_proj, self.value_proj, self.norm_key, self.norm_query, self.norm_conv):
+            shards.replicated(module)
+        self.conv_weight.sequence_parallel = shards.summed
 
     def forward(
         self, stream: torch.Tensor, input_ids: torch.Tensor, sequences: PackedSequences | None = None
     ) -> torch.Tensor:
-        """Returns what is added to ``stream`` [tokens, 1, branches * hidden] for ``input_ids`` [1, tokens], one
-        sequence or the ``sequences`` of a pack: an n-gram and the recent past end where a sequence starts."""
+        """Returns what is added to ``stream`` [own tokens, 1, branches * hidden], this rank's tokens of
+        ``input_ids`` [1, tokens], every rank's: one sequence or the ``sequences`` of a pack, where an n-gram and
+        the recent past end at a sequence's start."""
         sequence_starts = None if sequences is None else sequences.first_tokens(input_ids.device)
-        rows = self.table(self.rows(input_ids, sequence_starts)).flatten(-2).transpose(0, 1)  # [tokens, 1, ngram dim]
+        token_n = input_ids.shape[1]
+        slice_first, slice_end = self.shards.sliced(token_n)
+        first, end = self.shards.own(token_n)
+        # [own tokens, 1, ngram dim]: the table's rows of the slice's tokens, this rank's with all their features
+        rows = self.rows(input_ids, sequence_starts)[0, slice_first:slice_end]
+        rows = self.table(rows).flatten(-2).unsqueeze(1)
         keys = self.norm_key(self.key_proj(rows)).unflatten(-1, (self.branch_n, self.hidden_size))
         queries = self.norm_query(stream).unflatten(-1, (self.branch_n, self.hidden_size))
         agreement = (keys * queries).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
@@ -60,11 +70,23 @@ class NgramEmbedding(torch.nn.Module):
         gates = torch.sigmoid(agreement.abs().clamp_min(1e-6).sqrt() * agreement.sign())
         gated = (gates * self.value_proj(rows).unsqueeze(-2)).flatten(-2)
 
-        normed = self.norm_conv(gated)
-        if sequences is None:
-            return gated + self.recent_past(normed)
+        # the recent past of this rank's tokens reaches into the tokens of the ranks before it, of its slice and of
+        # the slice before
+        reach = (self.conv_weight.shape[-1] - 1) * self.conv_dilation
+        normed = self.shards.whole_slice(self.norm_conv(gated))
+        before = self.shards.before(normed, reach)
+        normed, normed_first = torch.cat([before, normed]), slice_first - len(before)
         # a sequence's padding follows it, so it can be convolved with it
-        return gated + torch.cat([self.recent_past(normed[start:end]) for start, end in sequences.padded_spans()])
+        spans = [(0, token_n)] if sequences is None else sequences.padded_spans()
+        pasts = []
+        for start, stop in spans:
+            own_start, own_stop = max(start, first), min(stop, end)
+            if own_start < own_stop:
+                context_start = max(start, own_start - reach)
+                context = normed[context_start - normed_first : own_stop - normed_first]
+                pasts.append(self.recent_past(context)[own_start - context_start :])
+
+        return gated + torch.cat(pasts)
 
     def rows(self, input_ids: torch.Tensor, sequence_starts: torch.Tensor | None = None) -> torch.Tensor:
         """The table rows of each token's n-grams [1, tokens, heads]: the heads of the n-grams of two tokens, then
