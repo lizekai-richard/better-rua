@@ -19,6 +19,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.training import pretrain, print_rank_0
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import parse_and_validate_args
+from megatron.training.config.instantiate_utils import target_allowlist
 from megatron.training.global_vars import set_run_config
 
 from pear.sft.dataset import TokenizedConversationDataset
@@ -61,9 +62,17 @@ class SFT:
             raise ValueError("pear.sft trains one conversation or one pack per micro-batch: --micro-batch-size 1")
         if args.sft_pack_tokens is not None and args.sft_pack_tokens != args.seq_length:
             raise ValueError("a pack is the run's sequence: --seq-length must be --sft-pack-tokens")
+        # a model of Megatron-LM's stack of a pattern of layers; another's layers are its family's own
+        patterned = getattr(model_config, "hybrid_layer_pattern", None) is not None
+        if not patterned and (args.sft_context_parallel_stack is not None or args.sft_drop_mtp):
+            raise ValueError(
+                f"--sft-context-parallel-stack and --sft-drop-mtp are for a model of a pattern of layers, which "
+                f"{type(model_config).__name__} is not"
+            )
         if args.context_parallel_size > 1:
-            # the model family's own layers for it (--sft-context-parallel-stack), each rank an equal slice of a pack
-            if args.sft_context_parallel_stack is None:
+            # each rank an equal slice of a pack, by the model family's own layers for it: the stack of them that
+            # takes the place of Megatron-LM's (--sft-context-parallel-stack), or the layers the model has anyway
+            if patterned and args.sft_context_parallel_stack is None:
                 raise ValueError("context parallelism is the model family's own: --sft-context-parallel-stack")
             if args.sft_pack_tokens is None:
                 raise ValueError("a context-parallel rank holds a slice of a pack: --sft-pack-tokens")
@@ -82,6 +91,9 @@ class SFT:
         parser.add_argument("--load")
         parser.add_argument("--pretrained-checkpoint")
         known, _ = parser.parse_known_args()
+        # a checkpoint names the classes of its model's config and builder: pear's model families are among those
+        # Megatron-LM may import for it
+        target_allowlist.add_prefix("pear.models.")
         model_config = cls.checkpoint_model_config_of(known.load, known.pretrained_checkpoint)
 
         defaults = {
@@ -149,7 +161,8 @@ class SFT:
             default=None,
             metavar="CLASS_PATH",
             help="the model family's layer stack for a context-parallel size above one, by the path of the function "
-            "that returns its spec: every rank of a context-parallel group holds an equal slice of a pack",
+            "that returns its spec, for a model of Megatron-LM's stack of a pattern of layers: every rank of a "
+            "context-parallel group holds an equal slice of a pack",
         )
         group.add_argument(
             "--sft-drop-mtp",
@@ -168,11 +181,18 @@ class SFT:
         transformer.tensor_model_parallel_size = args.tensor_model_parallel_size
         transformer.pipeline_model_parallel_size = args.pipeline_model_parallel_size
         transformer.context_parallel_size = args.context_parallel_size
+        # a mixture of experts' own: the ranks an expert's weights are split over, and those the experts are
+        transformer.expert_tensor_parallel_size = args.expert_tensor_parallel_size
+        transformer.expert_model_parallel_size = args.expert_model_parallel_size
         if args.context_parallel_size > 1:
             # the residual stream is an equal slice of the pack per rank at every layer, and the family's own layers
             # do what crosses the ranks: Megatron-LM's own context parallelism has nothing left to convert or split
             transformer.linear_cp_layout = transformer.attention_cp_layout = "contiguous"
-            config.hybrid_stack_spec = pkgutil.resolve_name(args.sft_context_parallel_stack)
+            if args.sft_context_parallel_stack is not None:
+                config.hybrid_stack_spec = pkgutil.resolve_name(args.sft_context_parallel_stack)
+            # every rank is given the whole pack: the ranks encode a share of its images each and gather their
+            # embeddings, where Megatron-LM would have every rank encode them all and keep its slice's
+            transformer.vision_dp_when_cp = True
         transformer.sequence_parallel = args.sequence_parallel
         dtype = torch.bfloat16 if args.bf16 else torch.float16 if args.fp16 else torch.float32
         transformer.params_dtype = dtype

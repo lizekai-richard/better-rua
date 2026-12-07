@@ -12,6 +12,7 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.utils import sharded_state_dict_default
 from torch.utils.checkpoint import checkpoint
 
 from pear.models.qwen4.sft.config import Qwen4TransformerConfig
@@ -31,6 +32,7 @@ class Qwen4Layer(MegatronModule):
 
     def __init__(self, config: Qwen4TransformerConfig, layer_index: int, pg_collection: Any) -> None:
         super().__init__(config)
+        self.tp_group = pg_collection.tp  # the ranks a Megatron-LM checkpoint has the layer's state shared among
         self.layer_number = layer_index + 1  # Megatron-LM's layers count from 1
         shards = TokenShards(config, pg_collection)
         gate = (config.hidden_size, config.residual_branch_n, config.residual_gate_rank, config.layernorm_epsilon)
@@ -107,6 +109,7 @@ class Qwen4Stack(MegatronModule):
 
     def __init__(self, config: Qwen4TransformerConfig, pg_collection: Any) -> None:
         super().__init__(config)
+        self.tp_group = pg_collection.tp
         self.branch_n = config.residual_branch_n
         self.layers = torch.nn.ModuleList(
             Qwen4Layer(config, index, pg_collection) for index in range(config.num_layers)
@@ -135,3 +138,15 @@ class Qwen4Stack(MegatronModule):
                 stream = layer(stream, rotary_pos_emb, input_ids, sequences)
 
         return self.readout(stream)[0]
+
+    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
+        """The stack's state for a Megatron-LM checkpoint, which any number of tensor parallel ranks reads its
+        parts from: each layer's as the layer's modules split it over the ranks. Megatron-LM would take the list
+        of layers, no module of its own, for state that every rank holds whole."""
+        state = sharded_state_dict_default(
+            self.readout, f"{prefix}readout.", sharded_offsets, metadata, tp_group=self.tp_group
+        )
+        for index, layer in enumerate(self.layers):
+            state.update(layer.sharded_state_dict(f"{prefix}layers.{index}.", sharded_offsets, metadata))
+
+        return state

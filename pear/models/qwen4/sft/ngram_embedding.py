@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 
 import torch
+from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint
 
 from pear.models.qwen4.sft.config import Qwen4TransformerConfig
 from pear.models.qwen4.sft.gated_residual import BranchNorm
@@ -87,6 +88,18 @@ class NgramEmbedding(torch.nn.Module):
                 pasts.append(self.recent_past(context)[own_start - context_start :])
 
         return gated + torch.cat(pasts)
+
+    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None) -> dict:
+        """The module's state for a Megatron-LM checkpoint, which any number of tensor parallel ranks reads its
+        parts from: the table as this rank's share of its features, the rest as every rank's whole."""
+        return make_sharded_tensors_for_checkpoint(
+            self.state_dict(keep_vars=True),
+            prefix,
+            {"table.weight": FeatureSplitEmbedding.SPLIT_DIM},
+            sharded_offsets,
+            tp_group=self.shards.group,
+            dp_cp_group=ensure_metadata_has_dp_cp_group(metadata)["dp_cp_group"],
+        )
 
     def rows(self, input_ids: torch.Tensor, sequence_starts: torch.Tensor | None = None) -> torch.Tensor:
         """The table rows of each token's n-grams [1, tokens, heads]: the heads of the n-grams of two tokens, then

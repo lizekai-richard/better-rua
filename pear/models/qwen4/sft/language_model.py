@@ -43,6 +43,11 @@ class Qwen4LanguageModel(LanguageModule):
             raise NotImplementedError("a Qwen4 language model is one pipeline stage")
         if mtp_block_spec is not None or share_embeddings_and_output_weights:
             raise NotImplementedError("a Qwen4 language model has no multi-token prediction and no tied weights")
+        # what Megatron-LM asks any language model: this one is a whole pipeline, with its own output weights
+        self.vocab_size = vocab_size
+        self.max_sequence_length = max_sequence_length
+        self.pre_process = True
+        self.post_process = True
         self.share_embeddings_and_output_weights = False
         self.shards = TokenShards(config, pg_collection)
         self.embedding = LanguageModelEmbedding(
@@ -72,6 +77,8 @@ class Qwen4LanguageModel(LanguageModule):
             gather_output=False,
             tp_group=pg_collection.tp,
         )
+        # marks the embedding and output weights as an optimizer may treat them
+        self.setup_embeddings_and_output_layer()
 
     def forward(
         self,

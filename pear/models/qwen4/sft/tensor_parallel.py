@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
+from megatron.core.tensor_parallel import gather_from_sequence_parallel_region, set_tensor_model_parallel_attributes
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 from pear.models.qwen4.sft.config import Qwen4TransformerConfig
@@ -127,6 +127,8 @@ class FeatureSplitEmbedding(torch.nn.Module):
     rows and an equal share of each row's features, in the ranks' order (as transformers splits a Qwen4 n-gram
     table). A rank looks up the rows of all the tokens the ranks hold together and gets its own tokens' whole."""
 
+    SPLIT_DIM = 1  # the dimension of the weight the ranks split
+
     def __init__(self, row_n: int, feature_n: int, dtype: torch.dtype, shards: TokenShards) -> None:
         super().__init__()
         if feature_n % shards.rank_n:
@@ -134,6 +136,8 @@ class FeatureSplitEmbedding(torch.nn.Module):
         self.shards = shards
         # a checkpoint's: zeros until one is loaded, in the model's precision, not numbers drawn at random in float32
         self.weight = torch.nn.Parameter(torch.zeros(row_n, feature_n // shards.rank_n, dtype=dtype))
+        # a rank's part of a parameter, not its copy of one: Megatron-LM counts every rank's in a gradient's norm
+        set_tensor_model_parallel_attributes(self.weight, is_parallel=True, dim=self.SPLIT_DIM, stride=1)
 
     def forward(self, rows: torch.Tensor) -> torch.Tensor:
         """Returns the features [own tokens, ..., features] of the ``rows`` [tokens, ...] of the tokens the ranks
