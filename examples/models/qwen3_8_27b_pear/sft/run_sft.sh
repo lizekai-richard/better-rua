@@ -9,7 +9,8 @@
 # from its last checkpoint:
 #   NODE_RANK=<this node's place, 0 the first> NNODES=<nodes> MASTER_ADDR=<the first node> \
 #     MEGATRON_SRC=<Megatron-LM checkout> CHECKPOINT=<the model as a Megatron checkpoint> DATA="<shard dirs>" \
-#     RUN=<run dir> STEPS=<steps> bash examples/models/qwen3_8_27b_pear/sft/run_sft.sh
+#     RUN=<run dir> STEPS=<steps> [VALID_DATA="<shard dirs>" EVAL_EVERY=<steps>] \
+#     bash examples/models/qwen3_8_27b_pear/sft/run_sft.sh
 # Extra arguments are Megatron-LM's.
 set -euo pipefail
 
@@ -23,6 +24,9 @@ MEGATRON_SRC=${MEGATRON_SRC:?the Megatron-LM checkout}
 CHECKPOINT=${CHECKPOINT:?the model as a Megatron checkpoint}
 # the directories of tokenized shards, separated by spaces
 DATA=${DATA:?the directories of tokenized shards}
+# the directories of tokenized shards the validation loss is taken on, separated by spaces: every pack of them every
+# EVAL_EVERY steps and at the run's end; empty: no validation
+VALID_DATA=${VALID_DATA:-}
 RUN=${RUN:?the run directory}
 STEPS=${STEPS:?the steps the run takes in all}
 NNODES=${NNODES:-1}
@@ -41,6 +45,7 @@ BATCH=${BATCH:-$((4 * NNODES / CONTEXT_PARALLEL))}
 LR=${LR:-1e-5}
 MIN_LR=${MIN_LR:-1e-6}
 WARMUP_STEPS=${WARMUP_STEPS:-$((STEPS * 3 / 100 + 1))}
+EVAL_EVERY=${EVAL_EVERY:-$STEPS}
 # a checkpoint every so many steps, the model with its optimizer state: the last one is kept, and the run's last
 SAVE_EVERY=${SAVE_EVERY:-$STEPS}
 # the steps between the checkpoints that stay: none before the run's last, in whole checkpoint intervals as
@@ -78,6 +83,25 @@ DATA_ARGS=(
   --dataloader-type cyclic
   --num-workers 4
 )
+
+# no validation, or the whole validation set at a time
+EVAL_ARGS=(--eval-iters 0 --eval-interval "$((STEPS + 1))")
+if [ -n "$VALID_DATA" ]; then
+  read -r -d '' -a VALID_DIRS <<< "$VALID_DATA" || true
+  EVAL_ARGS=(
+    --sft-valid-data "${VALID_DIRS[@]}"
+    --full-validation
+    # as a list of one validation set: Megatron-LM's evaluation takes the steps of a full validation from a list
+    --multiple-validation-sets
+    --validation-set-names heldout
+    --eval-interval "$EVAL_EVERY"
+    # a pack at a time for every group of nodes that holds one: each pack once
+    --eval-global-batch-size "$((NNODES / CONTEXT_PARALLEL))"
+    --eval-micro-batch-size 1
+    # what an evaluation allocated goes back to the GPU before training goes on
+    --eval-empty-cuda-cache
+  )
+fi
 
 MODEL_ARGS=(
   --pretrained-checkpoint "$CHECKPOINT"
@@ -119,8 +143,7 @@ RUN_ARGS=(
   --save-retain-interval "$RETAIN_EVERY"
   "${EXIT_ARGS[@]}"
   --log-interval 1
-  --eval-iters 0
-  --eval-interval "$((STEPS + 1))"
+  "${EVAL_ARGS[@]}"
   --tensorboard-dir "$RUN/tensorboard"
   "${WANDB_ARGS[@]}"
 )

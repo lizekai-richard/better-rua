@@ -103,3 +103,35 @@ def test_a_pack_holds_what_the_model_takes_for_its_conversations_images_in_their
         name for conversation in dataset.packs[0] for name in [conversation] * conversation
     ]
     assert "image_names" not in PackedConversationDataset(Conversations([5]), pack_tokens=16, seed=0)[0]
+
+
+def test_packs_are_split_to_a_multiple_with_every_conversation_still_in_one():
+    packs = [[0, 1, 2, 3, 4], [5, 6], [7]]
+
+    split = Packer.to_multiple(packs, 4)
+
+    assert len(split) == 4
+    assert sorted(index for pack in split for index in pack) == list(range(8))
+    # the pack of the most conversations is the one split, in halves, and the others are as they were
+    assert split == [[0, 1], [5, 6], [7], [2, 3, 4]]
+    assert Packer.to_multiple(packs, 3) == packs
+    assert packs == [[0, 1, 2, 3, 4], [5, 6], [7]]
+
+
+def test_packs_of_one_conversation_each_cannot_be_split_to_a_multiple():
+    with pytest.raises(ValueError, match="3 packs of one conversation each are not a multiple of 4 packs"):
+        Packer.to_multiple([[0], [1], [2]], 4)
+
+
+def test_a_dataset_of_a_multiple_of_packs_holds_every_conversation_once():
+    lengths = [int(length) for length in np.random.default_rng(3).integers(1, 40, size=200)]
+
+    dataset = PackedConversationDataset(Conversations(lengths), pack_tokens=128, seed=0, pack_multiple=5)
+    packed_as_is = PackedConversationDataset(Conversations(lengths), pack_tokens=128, seed=0)
+
+    assert len(packed_as_is) == 32 and len(dataset) == 35
+    assert sorted(index for pack in dataset.packs for index in pack) == list(range(200))
+    assert dataset.filled_fraction == sum(lengths) / (len(dataset) * 128)
+    # a pack that was split is two packs of the same tokens in all, each still whole
+    trained = sum(float(dataset[pack]["loss_mask"].sum()) for pack in range(len(dataset)))
+    assert trained == sum(float(packed_as_is[pack]["loss_mask"].sum()) for pack in range(len(packed_as_is)))

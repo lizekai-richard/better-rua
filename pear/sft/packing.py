@@ -45,15 +45,36 @@ class Packer:
 
         return packs
 
+    @staticmethod
+    def to_multiple(packs: list[list[int]], multiple: int) -> list[list[int]]:
+        """Returns the packs as a multiple of ``multiple`` of them, every conversation still in one: the pack of the
+        most conversations is split in two until their number is one."""
+        packs = [list(pack) for pack in packs]
+        while len(packs) % multiple:
+            largest = max(range(len(packs)), key=lambda pack: len(packs[pack]))
+            pack = packs[largest]
+            if len(pack) < 2:
+                raise ValueError(f"{len(packs)} packs of one conversation each are not a multiple of {multiple} packs")
+            packs[largest] = pack[: len(pack) // 2]
+            packs.append(pack[len(pack) // 2 :])
+
+        return packs
+
 
 class PackedConversationDataset(Dataset):
     """Tokenized conversations in packs of ``pack_tokens`` tokens, one sample each: the conversations' tokens, labels
     and loss masks one after another, where each conversation ends, and what the model takes for the pack's images.
     Each conversation is padded, without loss, to a multiple of ``sequence_multiple`` tokens, and the last one to the
-    end of the pack: every pack has the same number of tokens, whatever it holds."""
+    end of the pack: every pack has the same number of tokens, whatever it holds. The packs are a multiple of
+    ``pack_multiple`` of them: what a pass over all of them once needs when so many are taken at a time."""
 
     def __init__(
-        self, conversations: TokenizedConversationDataset, pack_tokens: int, seed: int, sequence_multiple: int = 1
+        self,
+        conversations: TokenizedConversationDataset,
+        pack_tokens: int,
+        seed: int,
+        sequence_multiple: int = 1,
+        pack_multiple: int = 1,
     ) -> None:
         if pack_tokens % sequence_multiple:
             raise ValueError("a pack's tokens must be a multiple of a conversation's multiple of tokens")
@@ -62,7 +83,7 @@ class PackedConversationDataset(Dataset):
         self.sequence_multiple = sequence_multiple
         # a conversation's sample is one token shorter than it: the tokens and the labels are shifted by one
         padded_lengths = self._padded(conversations.sample_lengths(), sequence_multiple)
-        self.packs = Packer.pack(padded_lengths, pack_tokens, seed)
+        self.packs = Packer.to_multiple(Packer.pack(padded_lengths, pack_tokens, seed), pack_multiple)
         self.filled_fraction = float(padded_lengths.sum()) / (len(self.packs) * pack_tokens)
 
     @staticmethod

@@ -14,6 +14,8 @@ from typing import Any
 
 import torch
 from megatron.bridge.models.conversion.checkpoint import load_model_config
+from megatron.core import parallel_state
+from megatron.core.datasets.utils import Split
 from megatron.core.enums import ModelType
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.training import pretrain, print_rank_0
@@ -136,6 +138,13 @@ class SFT:
         group = parser.add_argument_group(title="pear sft")
         group.add_argument(
             "--sft-data", nargs="+", required=True, help="the directories of tokenized shards to train on"
+        )
+        group.add_argument(
+            "--sft-valid-data",
+            nargs="+",
+            default=None,
+            help="the directories of tokenized shards the validation loss is taken on, cut and packed as the training "
+            "ones; with --full-validation every one of them at each evaluation (default: no validation)",
         )
         group.add_argument(
             "--sft-pack-tokens",
@@ -266,29 +275,45 @@ class SFT:
         return config
 
     def datasets(self, train_val_test_num_samples: Any, vp_stage: int | None = None) -> tuple:
-        """The training conversations; no validation or test split yet."""
+        """The training conversations, and with --sft-valid-data the validation ones; no test split."""
+        args = self.args
+        train = self.conversations(args.sft_data, "training")
+        valid = None
+        if args.sft_valid_data is not None:
+            # with --full-validation every data-parallel rank takes one of them at a time, each of them once
+            valid = self.conversations(
+                args.sft_valid_data, "validation", pack_multiple=parallel_state.get_data_parallel_world_size()
+            )
+            valid.split = Split.valid  # what Megatron-LM's data loader knows a validation set by
+
+        return train, valid, None
+
+    def conversations(self, shard_dirs: list[str], name: str, pack_multiple: int = 1) -> Any:
+        """The conversations of the directories, cut to the run's tokens: one a sample, or with --sft-pack-tokens a
+        pack of them a sample."""
         args = self.args
         max_tokens = args.sft_max_tokens
         if args.sft_pack_tokens is not None:
             # a sample is its conversation less the token the labels are shifted by, so one of a pack's tokens fits
             max_tokens = min(max_tokens or args.sft_pack_tokens, args.sft_pack_tokens)
-        dataset = TokenizedConversationDataset(args.sft_data, max_tokens=max_tokens, min_tokens=args.sft_min_tokens)
-        print_rank_0(f"> pear.sft: {len(dataset)} conversations from {args.sft_data}")
+        dataset = TokenizedConversationDataset(shard_dirs, max_tokens=max_tokens, min_tokens=args.sft_min_tokens)
+        print_rank_0(f"> pear.sft: {len(dataset)} {name} conversations from {shard_dirs}")
         if args.sft_pack_tokens is None:
-            return dataset, None, None
+            return dataset
 
         packs = PackedConversationDataset(
             dataset,
             args.sft_pack_tokens,
             seed=args.seed,
             sequence_multiple=math.lcm(args.sft_pad_multiple, self.sequence_multiple()),
+            pack_multiple=pack_multiple,
         )
         print_rank_0(
-            f"> pear.sft: {len(packs)} packs of {args.sft_pack_tokens} tokens, {packs.filled_fraction:.1%} of them "
-            "conversations"
+            f"> pear.sft: {len(packs)} {name} packs of {args.sft_pack_tokens} tokens, {packs.filled_fraction:.1%} of "
+            "them conversations"
         )
 
-        return packs, None, None
+        return packs
 
     def sequence_multiple(self) -> int:
         """The tokens a conversation's length is a multiple of, padding included: sequence parallelism splits what
