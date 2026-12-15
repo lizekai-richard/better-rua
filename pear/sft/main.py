@@ -66,10 +66,11 @@ class SFT:
             raise ValueError("a pack is the run's sequence: --seq-length must be --sft-pack-tokens")
         # a model of Megatron-LM's stack of a pattern of layers; another's layers are its family's own
         patterned = getattr(model_config, "hybrid_layer_pattern", None) is not None
-        if not patterned and (args.sft_context_parallel_stack is not None or args.sft_drop_mtp):
+        stack_arguments = (args.sft_context_parallel_stack, args.sft_yarn_factor, args.sft_yarn_stack)
+        if not patterned and (any(argument is not None for argument in stack_arguments) or args.sft_drop_mtp):
             raise ValueError(
-                f"--sft-context-parallel-stack and --sft-drop-mtp are for a model of a pattern of layers, which "
-                f"{type(model_config).__name__} is not"
+                f"--sft-context-parallel-stack, --sft-yarn-factor, --sft-yarn-stack and --sft-drop-mtp are for a "
+                f"model of a pattern of layers, which {type(model_config).__name__} is not"
             )
         mtp_layers = getattr(model_config.transformer, "mtp_num_layers", None)
         if args.sft_trained_logits and mtp_layers and not args.sft_drop_mtp:
@@ -95,6 +96,7 @@ class SFT:
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         parser.add_argument("--load")
         parser.add_argument("--pretrained-checkpoint")
+        parser.add_argument("--sft-yarn-factor", type=float)
         known, _ = parser.parse_known_args()
         # a checkpoint names the classes of its model's config and builder: pear's model families are among those
         # Megatron-LM may import for it
@@ -104,7 +106,11 @@ class SFT:
         defaults = {
             argument: getattr(model_config.transformer, field) for argument, field in cls.MODEL_ARGUMENTS.items()
         }
-        defaults["max_position_embeddings"] = model_config.seq_length
+        # the positions the model reads: those it was trained on, times the factor YaRN extends them by
+        transformer = model_config.transformer
+        yarn_factor = known.sft_yarn_factor or getattr(transformer, "yarn_rotary_scaling_factor", None) or 1.0
+        trained_positions = getattr(transformer, "yarn_original_max_position_embeddings", None)
+        defaults["max_position_embeddings"] = int((trained_positions or model_config.seq_length) * yarn_factor)
         # the conversations are tokenized already: the run needs the vocabulary's size alone
         defaults["tokenizer_type"] = "NullTokenizer"
         defaults["vocab_size"] = model_config.vocab_size
@@ -176,6 +182,21 @@ class SFT:
             "memory and the time of the other tokens' logits, most of a long pack's where few tokens are trained",
         )
         group.add_argument(
+            "--sft-yarn-factor",
+            type=float,
+            default=None,
+            help="read sequences up to this many times the length the model was trained on, by YaRN: as rope_type "
+            "yarn with this factor does in the model's Hugging Face config (default: the checkpoint's own, if any); "
+            "the trained model is to be served with the same",
+        )
+        group.add_argument(
+            "--sft-yarn-stack",
+            default=None,
+            metavar="CLASS_PATH",
+            help="the model family's layer stack for YaRN, by the path of the function that returns its spec for "
+            "the model config, context-parallel or not, for a model of Megatron-LM's stack of a pattern of layers",
+        )
+        group.add_argument(
             "--sft-drop-mtp",
             action="store_true",
             help="build the model without the checkpoint's multi-token-prediction layers: they add their own loss",
@@ -224,6 +245,17 @@ class SFT:
             # the layers after the pattern's "/" are the multi-token-prediction layers
             config.hybrid_layer_pattern = config.hybrid_layer_pattern.partition("/")[0]
             transformer.mtp_num_layers = None
+
+        if args.sft_yarn_factor is not None:
+            transformer.yarn_rotary_scaling_factor = args.sft_yarn_factor
+            if transformer.yarn_original_max_position_embeddings is None:
+                transformer.yarn_original_max_position_embeddings = config.seq_length
+        # a model family whose transformer config has no YaRN has none
+        if getattr(transformer, "yarn_rotary_scaling_factor", None) is not None:
+            # this run's or the checkpoint's: the family's stack with it takes the place of any other
+            if args.sft_yarn_stack is None:
+                raise ValueError("YaRN is the model family's own: --sft-yarn-stack")
+            config.hybrid_stack_spec = pkgutil.resolve_name(args.sft_yarn_stack)
 
         for part in args.sft_freeze:
             field = self.FREEZE_FIELDS[part]
