@@ -11,7 +11,10 @@
 #     MEGATRON_SRC=<Megatron-LM checkout> CHECKPOINT=<the model as a Megatron checkpoint> DATA="<shard dirs>" \
 #     RUN=<run dir> STEPS=<steps> [VALID_DATA="<shard dirs>" EVAL_EVERY=<steps>] \
 #     bash examples/models/qwen3_8_27b_pear/sft/run_sft.sh
-# Extra arguments are Megatron-LM's.
+# Extra arguments are Megatron-LM's. A finished run's last checkpoint as a Hugging Face model, with MEGATRON_SRC and
+# this repository on PYTHONPATH:
+#   python -m pear.models.qwen3_5.sft.export_checkpoint --checkpoint <run dir>/ckpt \
+#     --model <the Hugging Face model CHECKPOINT was imported from> --output <export dir>
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd -P)
