@@ -24,6 +24,7 @@ from megatron.training.global_vars import set_run_config
 
 from pear.sft.dataset import TokenizedConversationDataset
 from pear.sft.packing import PackedConversationDataset
+from pear.sft.trained_logits import TrainedLogits
 
 
 class SFT:
@@ -54,6 +55,7 @@ class SFT:
     def __init__(self, args: argparse.Namespace, model_config: Any) -> None:
         self.args = args
         self.checkpoint_model_config = model_config
+        self.trained_logits: TrainedLogits | None = None  # of the model, once it runs
         # A micro-batch is one sample here, a conversation or a pack of them, and every rank reads its own copy of
         # it: the ranks of a data-parallel group draw the same samples, so neither a tensor-parallel nor a
         # context-parallel group needs a rank to hand it its batch, and the model takes each context-parallel rank's
@@ -69,6 +71,9 @@ class SFT:
                 f"--sft-context-parallel-stack and --sft-drop-mtp are for a model of a pattern of layers, which "
                 f"{type(model_config).__name__} is not"
             )
+        mtp_layers = getattr(model_config.transformer, "mtp_num_layers", None)
+        if args.sft_trained_logits and mtp_layers and not args.sft_drop_mtp:
+            raise ValueError("the multi-token-prediction layers take every token's logits: --sft-drop-mtp")
         if args.context_parallel_size > 1:
             # each rank an equal slice of a pack, by the model family's own layers for it: the stack of them that
             # takes the place of Megatron-LM's (--sft-context-parallel-stack), or the layers the model has anyway
@@ -163,6 +168,12 @@ class SFT:
             help="the model family's layer stack for a context-parallel size above one, by the path of the function "
             "that returns its spec, for a model of Megatron-LM's stack of a pattern of layers: every rank of a "
             "context-parallel group holds an equal slice of a pack",
+        )
+        group.add_argument(
+            "--sft-trained-logits",
+            action="store_true",
+            help="compute the logits and the cross entropy of the trained tokens alone: the same loss without the "
+            "memory and the time of the other tokens' logits, most of a long pack's where few tokens are trained",
         )
         group.add_argument(
             "--sft-drop-mtp",
@@ -266,6 +277,7 @@ class SFT:
             ends = batch["cu_seqlens"][0].cuda(non_blocking=True)
             padded_ends = batch["cu_seqlens_padded"][0].cuda(non_blocking=True)
             longest = int((padded_ends[1:] - padded_ends[:-1]).max())
+            self.name_trained_tokens(model, loss_mask)
             packed_seq_params = PackedSeqParams(
                 qkv_format="thd",
                 cu_seqlens_q=ends,
@@ -289,10 +301,19 @@ class SFT:
             labels = torch.nn.functional.pad(labels, (0, padding), value=int(labels[0, -1]))
             loss_mask = torch.nn.functional.pad(loss_mask, (0, padding), value=0.0)
 
+        self.name_trained_tokens(model, loss_mask)
         # no position ids: a vision-language model derives its own from the tokens
         output = model(tokens, None, None, labels=labels, loss_mask=loss_mask, **images)
 
         return self.losses_and_reduction(output, loss_mask)
+
+    def name_trained_tokens(self, model: torch.nn.Module, loss_mask: torch.Tensor) -> None:
+        """With --sft-trained-logits, the model computes the logits of this micro-batch's trained tokens alone."""
+        if not self.args.sft_trained_logits:
+            return
+        if self.trained_logits is None:
+            self.trained_logits = TrainedLogits.of(model)
+        self.trained_logits.train(loss_mask)
 
     def losses_and_reduction(self, output: Any, loss_mask: torch.Tensor) -> tuple:
         """The model's per-token losses and the function that reduces them. In a context-parallel group the model
