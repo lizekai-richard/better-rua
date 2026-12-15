@@ -197,6 +197,9 @@ class SFT:
         dtype = torch.bfloat16 if args.bf16 else torch.float16 if args.fp16 else torch.float32
         transformer.params_dtype = dtype
         transformer.pipeline_dtype = dtype
+        transformer.autocast_dtype = dtype
+        # what Megatron-LM casts the built model to: this run's precision, not the one the checkpoint was saved in
+        transformer.bf16, transformer.fp16 = bool(args.bf16), bool(args.fp16)
         # the weights come from the checkpoint
         transformer.perform_initialization = False
         # every micro-batch has its own number of trained tokens
