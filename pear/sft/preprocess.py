@@ -319,7 +319,8 @@ class Preprocessor:
             default=None,
             metavar="IMAGES",
             help="a turn reads at most this many of the latest images, the earlier ones folded into --folded-image: "
-            "the turns between two folds are one sample (default: every image, one sample a conversation)",
+            "the turns between two folds are one sample (default: every image, one sample a conversation). An image "
+            "part marked ephemeral is not counted, and is folded with the counted image before it",
         )
         parser.add_argument(
             "--image-fold",

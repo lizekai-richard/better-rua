@@ -91,6 +91,38 @@ def test_parts_without_an_index_keep_naming_their_images_once_earlier_ones_are_f
     assert [shown(sample) for sample in samples] == [[0], [FOLDED, 1], [FOLDED, FOLDED, 2]]
 
 
+def test_an_ephemeral_image_is_not_counted_and_is_folded_with_the_counted_image_before_it():
+    # an observation with the task and after every second step; a rendered result after the steps between
+    messages = [{"role": "user", "content": [{"type": "image", "index": 0}, {"type": "text", "text": "do it"}]}]
+    for step in range(5):
+        messages.append({"role": "assistant", "content": f"act {step}"})
+        if step < 4:
+            part = {"type": "image", "index": step + 1}
+            messages.append({"role": "tool", "content": [part if step % 2 else {**part, "ephemeral": True}]})
+
+    samples = ImageWindow(2, 1, FOLDED).samples(messages)
+
+    # two observations came before step 3, with a result after each: nothing is folded until the third observation,
+    # which folds the first one and the result that followed it
+    assert [shown(sample) for sample in samples] == [[0, 1, 2, 3], [FOLDED, FOLDED, 2, 3, 4]]
+    assert [trained(sample) for sample in samples] == [["act 0", "act 1", "act 2", "act 3"], ["act 4"]]
+    # a result that follows a kept observation stays, with its mark
+    assert samples[1][6]["content"] == [{"type": "image", "index": 3, "ephemeral": True}]
+
+
+def test_an_ephemeral_image_between_the_last_folded_and_the_first_kept_image_is_folded():
+    messages = [
+        {"role": "user", "content": [{"type": "image"}, {"type": "image", "ephemeral": True}, {"type": "image"}]},
+        {"role": "assistant", "content": "act 0"},
+        {"role": "tool", "content": [{"type": "image", "ephemeral": True}, {"type": "image"}]},
+        {"role": "assistant", "content": "act 1"},
+    ]
+
+    samples = ImageWindow(2, 1, FOLDED).samples(messages)
+
+    assert [shown(sample) for sample in samples] == [[0, 1, 2], [FOLDED, FOLDED, 2, 3, 4]]
+
+
 def test_a_conversation_within_the_window_or_without_images_is_one_sample():
     text_only = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
 
